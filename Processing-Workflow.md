@@ -1,190 +1,300 @@
 # Processing Workflow
 
-Canonical source: [`docs/workflow.md`](https://github.com/Anonify-v2-0/Anonify2.0/blob/main/docs/workflow.md). Failure codes: [`docs/failure-codes.md`](https://github.com/Anonify-v2-0/Anonify2.0/blob/main/docs/failure-codes.md).
+How an uploaded file becomes a reviewable document, and what keeps that process alive through timeouts, cold starts, provider outages and crashes.
+
+Canonical source: [`docs/workflow.md`](https://github.com/Anonify-v2-0/Anonify2.0/blob/main/docs/workflow.md) · code: `lib/workflows/process-document.ts`. Failure codes: [[Failure Codes]].
 
 ---
 
 ## 1. Why not a request
 
-Extraction, OCR and model calls are slow and fail in uninteresting ways.
+The obvious implementation is a long POST handler. It fails in three ways that matter here:
 
-- Inside a request, a timeout **loses the work**.
-- In a background promise, a cold start loses it **silently**.
+- **A timeout loses the work.** Extraction, OCR and a model pass over a 40-page PDF can exceed any sane request budget, and retrying means starting over.
+- **A background promise loses it silently.** Kick the work off and return, and a cold start or a recycled instance ends it with nothing written down.
+- **Partial failure is unrecoverable.** If analysis fails after extraction succeeded, a request-scoped implementation has no way to resume.
 
-So processing is a durable run. Each stage is a `"use step"` function: retried on its own, its result persisted, so a replay resumes at the first step that has not completed. A provider timing out costs a retry, never the upload.
+A durable run (the Workflow SDK) fixes all three. Each step's result is persisted, a failure resumes from the last completed step, and a step that throws is retried on its own. `FatalError` marks the failures retrying cannot fix: an unsupported file type does not become supported on the third attempt.
 
-Durable runs need somewhere to live. On Vercel that is provided; self-hosted it is Postgres, through `@workflow/world-postgres`, and `instrumentation.ts` starts the worker that polls for jobs. **Without that worker a self-hosted install would accept uploads and never process them.**
+### Where the runs live
+
+| Deployment | World | Worker |
+| --- | --- | --- |
+| Vercel | supplied by the platform | none needed; leave `WORKFLOW_TARGET_WORLD` / `WORKFLOW_POSTGRES_URL` **unset** |
+| Docker / self-hosted | `@workflow/world-postgres`, in the same Postgres | started by `instrumentation.ts` |
+
+Two things are easy to get wrong, and both fail quietly:
+
+- **The worker has to be started.** Without it, a self-hosted install accepts uploads and never processes them.
+- **The world reads `WORKFLOW_POSTGRES_URL`, not `DATABASE_URL`,** and falls back to `postgres://world:world@localhost:5432/world` rather than failing. `instrumentation.ts` defaults it from `DATABASE_URL`.
 
 ---
 
-## 2. The steps
+## 2. Getting in line: admission
+
+`POST /api/documents/:id/process` does not start a run directly. It:
+
+1. applies the `processing` rate limit (by network key) and checks ownership;
+2. **returns the existing run** if the document already has a `workflowRunId` (`{ runId, resumed: true }`), so a retried click never starts a rival run;
+3. marks the document `queued` and asks **admission** (`lib/documents/admission.ts`) whether the owner has a free slot.
+
+A document waits in `queued` until one of four things admits it:
+
+| When | Why |
+| --- | --- |
+| The process route | the bytes have just landed |
+| The retry route | pressing Retry is not a way around the limit |
+| **The end of every run**, success *or* failure (`admitNext`) | this is what makes it a queue rather than a throttle; forgetting the failure path is how a queue drains only when everything goes right |
+| The cleanup endpoint, `/api/cron/cleanup` (`admitStalled`) | a backstop for a run killed mid-flight, when the event that would free the slot never arrives. It runs from Vercel cron, the `sweep.yml` Action or the Compose `scheduler`; `pnpm cleanup` does **not** run it |
+
+Slots are per owner: `ANONIFY_BATCH_PROCESSING`, 3 on the demo profile and 6 self-hosted.
+
+---
+
+## 3. The orchestrator
+
+The `"use workflow"` function only sequences. It runs in a sandbox without Node built-ins, so it holds no logic beyond ordering and error handling:
+
+```ts
+export async function processDocument(documentId: string) {
+  "use workflow"
+  try {
+    await publishStatus(documentId, "queued",      "document.queued",      { progress: 10 })
+    await publishStatus(documentId, "extracting",  "document.extracting",  { progress: 30 })
+    await ingestUpload(documentId)
+    const expansion = await expandContainerStep(documentId)
+
+    if (expansion.container) {                    // a mailbox stops here: it IS the batch
+      await finishContainer(documentId, expansion.children)
+      await admitNext(documentId)
+      return { documentId, status: "expanded" }
+    }
+
+    await publishStatus(documentId, "normalizing", "document.normalizing", { progress: 55 })
+    const { pageCount } = await extractAndNormalize(documentId)
+
+    await publishStatus(documentId, "analyzing",   "document.ai.started",  { progress: 70 })
+    const { suggestions } = await analyze(documentId)
+
+    await carryDecisions(documentId)              // batch + global rules reach this document
+    await finish(documentId, pageCount, suggestions)
+    await admitNext(documentId)                   // this slot is free; start the next
+    return { documentId, status: "ready" }
+  } catch (error) {
+    await fail(documentId, message(error))
+    await admitNext(documentId)                   // a failure frees the slot too
+    return { documentId, status: "failed" }
+  }
+}
+```
+
+Everything real is a `"use step"` with full Node access: parsing, crypto, database, model calls.
 
 ```mermaid
 flowchart TD
-    Q["publishStatus: queued"] --> ING["ingestUpload<br/>fetch, sniff, checksum, seal, delete the plaintext"]
-    ING --> ATT{"a message with<br/>attachments?"}
-    ATT -- yes --> CH["expandAttachments<br/>each attachment becomes a document with its own run"]
-    ATT -- no --> EX
-    CH --> EX["extractAndNormalize<br/>re-verify the checksum, dispatch to the format pipeline,<br/>charge the allowance once"]
-    EX --> AN["analyze<br/>detectors → contextual pass → expand<br/>every result written with status suggested"]
-    AN --> FIN["finish<br/>terminal status, last event, stream closed"]
-    ING -. throws .-> F["fail<br/>an error category in the log and a short message<br/>on the row — never the document's content"]
+    Q["queued"] --> ING["ingestUpload<br/>stream, size-check, sniff, SHA-256,<br/>seal in chunks, delete the plaintext"]
+    ING --> EXP{"expandContainer<br/>message with attachments?<br/>mailbox?"}
+    EXP -- "mailbox" --> FC["finishContainer<br/>status: expanded (terminal)"]
+    EXP -- "message with attachments" --> KIDS["each attachment → a child document<br/>with its own run (started at most once)"]
+    EXP -- "anything else" --> EX
+    KIDS --> EX["extractAndNormalize<br/>re-verify checksum · ranged/streamed read<br/>OCR scanned pages · write model + page index<br/>charge the allowance once"]
+    EX --> AN["analyze<br/>patterns → classify → contextual → verify → expand<br/>vision pass for pixels · column pass for grids<br/>every result: status suggested"]
+    AN --> CD["carryDecisions<br/>batch + global rules applied here"]
+    CD --> FIN["finish · status: ready"]
+    FIN --> ADM["admitNext"]
+    FC --> ADM
+    ING -. throws .-> F["fail<br/>code + fixed sentence on the row"]
+    EXP -. throws .-> F
     EX -. throws .-> F
     AN -. throws .-> F
-    FIN --> DONE(["status: ready"])
-    F --> STOP(["status: failed"])
+    CD -. throws .-> F
+    F --> ADM
 ```
-
-### `ingestUpload` — take ownership of the bytes
-
-The browser uploaded straight to Blob storage, so this is the first moment the server sees the file.
-
-1. Fetch the plaintext upload.
-2. Reject empty or oversized files.
-3. **Sniff the content.** The declared MIME type and the filename are hints; the magic bytes decide. A `.pdf` that is actually a zip is rejected rather than guessed at.
-4. SHA-256 the bytes.
-5. Seal under a fresh per-document data key; store as `source.bin`.
-6. Delete the plaintext upload.
-
-Idempotent: on replay it sees `sourceBlobKey` already set and returns early rather than re-encrypting under a second key and orphaning the first.
-
-### `expandAttachments` — a message with attachments becomes a batch
-
-A message (`eml`) is parsed for its attachments, and each one becomes a first-class document with its own run, its own extraction and its own review. Every other kind falls straight through, and a message with nothing expandable in it costs one parse.
-
-Expansion runs **here** rather than at reservation — reservation happens before the browser has uploaded anything, so there are no bytes to parse and the declared MIME type is a guess — and **before extraction**, so the children are already queued while the message itself is still being read: a reviewer opening the batch sees the enclosures arriving rather than appearing at the end.
-
-A limit — the parser's or expansion's — is a verdict about **this message**, not weather. Retrying reads the same bytes and reaches the same number, so it is refused whole as `too-complex`; a partly expanded message would look complete and would not be.
-
-Each child's run is started at most once, guarded on the `workflowRunId` column rather than on the step replaying, so a retried step cannot race the first run through the same rows.
-
-### `extractAndNormalize` — one vocabulary from every format
-
-Reads the sealed source back, **re-verifies the checksum** (storage that returns different bytes than it was given is worth catching before those bytes are parsed), and dispatches to the format pipeline — see [[Supported Formats]].
-
-The normalized model is sealed under the same document key and stored **outside the database**. It contains the document's text, and text in a database column is text in every backup and every query log.
-
-This is also where the allowance is charged, because it is the first moment the real cost is known: pages for a document, cells for a grid, slides for a deck, kibibytes of decoded text for a message. Going over stops the pipeline — **it never deletes what the user uploaded.**
-
-The charge is **idempotent**, and it has to be. The step is retried on a storage blip or a cold worker and re-extracts from scratch each time, while the charge happens before the step returns — so a document that failed after charging and succeeded on the next attempt used to be billed twice for one upload. The fact of having charged is recorded on the document's own row, and a retry reads it back before deciding (`chargeDocumentUsage`).
-
-### `analyze` — propose, never decide
-
-Runs the detection pipeline ([[Redaction Engine]]), streaming progress as it goes, and writes every result as a row with `status: "suggested"`.
-
-- For **images** it additionally runs a vision pass over the actual pixels.
-- For **spreadsheets**, a column the model judges sensitive is written as **one column-level suggestion** rather than one per cell — because that is the decision the reviewer wants to make, and because ten thousand rows should not become ten thousand list items.
-
-> The pipeline never marks its own findings accepted. There is no code path in which detection produces an `accepted` redaction.
-
-### `finish` / `fail`
-
-Set the terminal status, emit the last event, close the stream. `fail` records an **error category** in the log and a short message on the document — never the document's content.
 
 ---
 
-## 3. Streaming
+## 4. Retries: paced, bounded, and honest
 
-Steps write newline-delimited JSON to the run's durable stream. `GET /api/documents/:id/stream` reads it, converts each line to an SSE frame **with its index**, and serves it with a 15-minute duration. The route is declared `supportsCancellation`, so a client that navigates away tears the invocation down rather than billing until the ceiling.
+Every step has **`maxRetries = 4`**. The SDK would enqueue each retry immediately, which is close to no retry at all against the failures that are actually transient (a cold worker, a storage blip). So a throwing step is rethrown through `paced`, which delays the next attempt with exponential backoff:
 
-The client hook (`hooks/use-processing-stream.ts`) tracks the last index it actually saw. On reconnect it asks for `startIndex = last + 1`, so a dropped connection **resumes** rather than replaying the run or missing its middle.
+```ts
+const MAX_BACKOFF_MS = 30_000
+function backoffMs(attempt: number) {
+  return Math.min(MAX_BACKOFF_MS, 1_000 * 2 ** Math.max(0, attempt - 1))
+}   // 1 s, 2 s, 4 s, 8 s … capped at 30 s
+```
 
-Events carry ids, stages, counts and durations. They **never carry document text** — the stream is a progress channel, not a data channel.
+- **`FatalError` passes through `paced` untouched.** It exists to say retrying cannot help, and wrapping it would throw that away.
+- **A step retry is the wrong altitude for a provider rate limit.** It re-runs the whole step (the decrypt, the rasterisation, every page already recognised). Calls to services this install does not own go through `lib/services/throttle.ts` instead, which paces them and retries **per request**, with jitter and honouring `Retry-After`. See [[AI Providers]].
+- **Retrying is idempotent by construction.** Ingest returns early when `sourceBlobKey` is set. Child runs are guarded on the `workflowRunId` column. Children are unique on `(parentDocumentId, sourcePartPath)` or the message index. The quota charge is recorded on the row. A rule carry skips a decision whose copy already exists.
+
+---
+
+## 5. The steps
+
+### `ingestUpload`: take ownership of the bytes
+
+The first moment the server sees the file.
+
+1. Read the stored size **without reading the object**, and refuse empty (`empty-file`) or oversized (`too-large`) uploads.
+2. Stream the plaintext upload.
+3. **Sniff the content.** The declared MIME type and the filename are hints; the magic bytes decide. A `.pdf` that is really a zip is `extension-mismatch`, an unknown kind is `unsupported-type`.
+4. SHA-256 the bytes in the same pass.
+5. Seal them under a fresh per-document data key in the **chunked `v1` envelope**, stored as `documents/:id/source.bin`.
+6. Delete the plaintext upload.
+
+Idempotent: on replay it sees `sourceBlobKey` already set and returns early, rather than re-encrypting under a second key and orphaning the first.
+
+### `expandContainer`: when one file becomes many
+
+Runs after ingest and before extraction, because reservation happens before there are any bytes to parse, and because running it first queues the children while the parent is still being read.
+
+- **A message (`eml`) with attachments in supported formats** gets one first-class child document per attachment, each with its own key, run, extraction, quota, review and export. Provenance is the parent and the MIME part path. The message itself continues to extraction.
+- **A mailbox (`mbox`)** becomes one document per message, each exactly like the same `.eml` uploaded on its own. The mailbox itself ends at the terminal status **`expanded`**. It is not ready (there is no model to open) and not failed.
+- Anything else falls straight through.
+
+A parser or expansion limit is a verdict about **this file**, not the weather, so it is refused whole as `too-complex`. A partly expanded message would look complete and would not be. A mailbox with bytes but no readable messages is `empty-container`. Each child's run starts **at most once**, guarded on the `workflowRunId` column rather than on the step replaying. Detail: [[Batches and Mailboxes]].
+
+### `extractAndNormalize`: one vocabulary from every format
+
+1. **Re-verify the source checksum** (`corrupt-source` on mismatch). Storage that returns different bytes than it was given is worth catching before those bytes are parsed.
+2. Dispatch on the sniffed kind to the format pipeline ([[Supported Formats]]). Most formats are read by **ranged or streamed reads** of the sealed source, not decrypted whole ([[Streaming IO]]). An archive the ranged zip reader cannot be certain about falls back to whole-file extraction.
+3. PDF pages with fewer than 16 characters of text are rasterised and **OCR'd** (Tesseract or Mistral). A misconfigured OCR provider fails at once as `configuration`.
+4. The normalized model is written, sealed under the same key, as `normalized.json.bin`, together with **`normalizedIndex`** (byte offsets of every page) **in the same database update**. A retried extraction therefore cannot leave one model's key beside another model's offsets.
+5. **Charge the daily allowance.** This is the first moment the real cost is known: pages, filled cells, slides, KiB of decoded email text. Going over is `quota`, and it never deletes the upload. The charge is **idempotent**: `metadata.quotaCharged` is set in the same transaction as the `UsageRecord` increment, and a retry reads it first.
+
+The model is stored **outside the database**. It contains the document's text, and text in a column is text in every backup and every query log.
+
+### `analyze`: propose, never decide
+
+Runs the detection pipeline ([[Redaction Engine]]), streaming `document.ai.progress` as chunks complete:
+
+- deterministic detectors on every page's text (free);
+- `classify`, then the **contextual pass** in ~6 KB chunks through the throttle, then a batched `verify` of shaky candidates, then **local expansion** of every value already judged (free);
+- for **images and scanned pages**, a vision pass over the pixels, driven here so its skip reason is kept;
+- for **spreadsheets**, one column-level judgement from headers plus five samples, written as **one column suggestion** rather than one per cell;
+- the preset's `categoryAllowed` filter applied to **model proposals too**.
+
+Every result is written with **`status: "suggested"`**. When the model pass fell short (no key, an unsupported model, a rate limit, an empty balance, the spend cap), the step writes **`document.ai.degraded`** with the reason, and the usage panel says so out loud.
+
+> The pipeline never marks its own findings accepted. There is no code path in which detection produces an `accepted` redaction.
+
+### `carryDecisions`: rules agreed elsewhere reach this document
+
+A batch is reviewed while its documents are still arriving, so a rule agreed on the first file has to reach the fourth, which was still being analysed when the reviewer agreed it. Two kinds of rule are carried here, after analysis so their redactions sit beside the suggestions:
+
+- **batch rules** (`BatchRule`) of the document's batch;
+- the owner's **global rules** (`OwnerRule`), which apply to everything uploaded after they were made.
+
+Each is materialised as a per-document `GlobalRule` whose redactions are **accepted**, because a rule is a decision. A switched-off rule is skipped. A carry is **not swallowed on failure**: a decision that silently did not arrive is a value the reviewer believes is gone everywhere. A rule that runs past the pattern budget in this document fails it as **`rule-too-broad`**. That is the one retryable verdict, because narrowing or switching off the rule changes the outcome, and the document still opens for review because extraction succeeded.
+
+### `finish` / `finishContainer` / `fail`
+
+These set the terminal status (`ready`, `expanded`, `failed`), emit the last event, and close the stream. `fail` classifies the thrown error into one of the [[Failure Codes]] and stores the **fixed sentence** for that code, never the thrown message, because a parser or driver error is not guaranteed to be free of document content. Then it frees the slot.
+
+---
+
+## 6. Retry
+
+`POST /api/documents/:id/retry` re-runs a **failed** document. Ingest is idempotent and every later step recomputes from the sealed source, so it is safe. Suggestions from the failed attempt are discarded, and anything a person touched (accepted, rejected) is kept. It goes back through admission and is refused (`409`, with `errorCode` and `retryable: false`) when the failure is not retryable or the upload is gone.
+
+---
+
+## 7. Streaming progress
+
+Steps write newline-delimited JSON to the run's durable stream:
+
+```ts
+const writer = getWritable<string>().getWriter()
+try { await writer.write(encodeStreamEvent(event)) }
+finally { writer.releaseLock() }   // an unreleased lock keeps the request alive
+```
+
+`GET /api/documents/:id/stream` converts each line into an SSE frame **with its index**, for up to 15 minutes, and is declared `supportsCancellation`, so a client that navigates away tears the invocation down. The client hook (`use-processing-stream.ts`) tracks the last index it saw and reconnects with `startIndex = last + 1`, so a dropped connection **resumes** rather than replaying the run or missing its middle.
+
+Events carry ids, stages, counts and durations. **They never carry document text.** The stream is a progress channel, not a data channel.
 
 ```mermaid
 stateDiagram-v2
     [*] --> queued: document.queued
     queued --> extracting: document.extracting
+    extracting --> expanded: document.expanded (a mailbox is the batch)
     extracting --> normalizing: document.normalizing
-    extracting --> expanded: document.expanded<br/>(a mailbox: it is the batch)
     normalizing --> analyzing: document.ai.started
-    analyzing --> analyzing: document.ai.progress ×N
-    analyzing --> ready: document.redaction.created<br/>then document.ready
-    extracting --> failed: document.failed
-    normalizing --> failed: document.failed
-    analyzing --> failed: document.failed
+    analyzing --> analyzing: document.ai.progress ×N · document.ai.degraded
+    analyzing --> ready: document.redaction.created, then document.ready
+    extracting --> failed: document.failed {code, retryable}
+    normalizing --> failed
+    analyzing --> failed
     ready --> [*]
     expanded --> [*]
     failed --> [*]
 ```
 
-`expanded` is the container's ending, and it is **terminal**. A mailbox expands into one document per message and then has nothing left to do: no model to normalize, no suggestions to analyze, no artifact to export. Running it through the remaining stages would mean an extractor that does not exist, and finishing it as `ready` would put it in the batch export as a document that could not be exported.
+An event looks like this. Only `type`, `documentId` and `at` are required:
+
+```json
+{ "type": "document.ai.progress", "documentId": "doc_…", "at": "2026-09-05T12:00:00.000Z",
+  "status": "analyzing", "progress": 70, "message": "Analyzing…",
+  "payload": { "stage": "text", "completed": 3, "total": 8, "suggestions": 12 } }
+```
+
+`decodeStreamEvent` returns `null` on a blank or malformed line rather than throwing, so a bad frame drops quietly instead of tearing down a live stream. When the stream reports `ready` or `failed`, the workspace calls `router.refresh()` once per status and opens the editor.
 
 ---
 
-## 4. Batch export
+## 8. Batch export: a durable run of its own
 
-Exporting a batch is a durable run of the same shape: one step per document, progress on a row rather than in the response. The work survives the request that asked for it, so the reviewer can close the window, watch progress from a button, or stop it.
+`lib/workflows/export-batch.ts`
 
-A batch **owns decisions, not processing**. Each document keeps its own run, its own quota accounting, its own failure and its own expiry — so one document failing leaves the rest exactly where they were, and the batch export delivers every document that succeeded, **naming the ones it could not include and why**.
+```
+POST   /api/batches/:id/export         create a BatchExport row, start the run → 202
+GET    /api/batches/:id/export         where the run has got to (and a fresh archive link)
+DELETE /api/batches/:id/export         stop it
+GET    /api/batches/:id/export/stream  follow it as SSE
+```
 
-Concurrency inside a batch export is bounded by `ANONIFY_BATCH_EXPORTING` — see [[Configuration]].
+- **`planExport`** reads the wave width once and carries it through the run. A workflow function replays, and configuration read there would let a value changed mid-run reshape the waves.
+- **`exportDocument`** is one step per document (`maxRetries = 4`, paced), run in **waves** of `ANONIFY_BATCH_EXPORTING`. It uses the same `deliver` function and the **same verification gate** as a single export, and charges the export allowance per document as a single export would.
+- The row is the record. Each step writes its outcome into `BatchExport.documents` under `SELECT … FOR UPDATE`, and **totals are recomputed from states**, never incremented, because a retried step would otherwise count twice.
+- **Progress is pushed, not polled.** After writing the row, each step writes a whole snapshot to the run's stream. `/export/stream` relays it with the same indexed resume. If the stream cannot be held open, the client falls back to reading the row every 5 seconds.
+- **Stopping** sets `cancelRequested` and then cancels the run. The document being redacted right now finishes and is kept. Everything already exported stays downloadable, because it was verified before the reviewer changed their mind.
+- `settleRemaining` names every document the run did not reach; `finishExport` / `failExport` write the terminal state.
 
----
-
-## 5. Expiry
-
-A second workflow (`lib/workflows/cleanup.ts`) runs every 15 minutes. On Vercel the schedule comes from `vercel.json`; **nothing outside Vercel reads that file**, so a self-hosted install drives it with `pnpm cleanup` from cron, or with the opt-in `scheduler` service in `docker-compose.yml`. See [[Deployment]].
-
-Either way:
-
-1. Mark documents past `expiresAt` as expired, so the workspace stops serving them mid-window.
-2. For each expired document, delete every artifact it owns — source, the plaintext upload if ingest never got to it, the normalized model, every export — **then** the row.
-3. Prune empty batches and stale rate-limit windows.
-
-A single run is bounded to **50 documents**, so the sweep cannot exceed its function's time budget. A backlog is worked down over successive runs.
-
-**Order matters.** The row is the only thing that knows where the bytes are, so it is deleted **last and only if storage cleared**. A document whose storage failed keeps its record and is retried next run. A blob that is already gone counts as deleted, which is what makes the job idempotent.
-
-A message and the attachments it expanded into share an expiry, so a page of this sweep routinely holds both. Purging the message takes its attachments with it — their rows cascade from its.
-
-Both this sweep and the explicit "delete now" go through the same `purgeDocument`, so there is **one list** of what a document owns. An earlier version of the delete route removed only the source and the export and left the normalized model — which contains the document's text — behind in storage with nothing tracking it.
-
-Retention windows are capped at **72 hours from creation**, and extending recomputes from creation rather than from now. Renewing repeatedly converges on the ceiling instead of walking it forward.
+The archive is **not** built by the run. `GET /api/batches/:id/download` assembles it later from the artifacts the run produced, in the shape the reviewer chose. See [[Batches and Mailboxes]].
 
 ---
 
-## 6. Failure, from the user's side
+## 9. Expiry
+
+`lib/workflows/cleanup.ts`, every 15 minutes: Vercel cron from `vercel.json` (daily on Hobby), the `sweep.yml` GitHub Action as a Hobby backstop, `pnpm cleanup` from cron, or the opt-in Compose `scheduler`. See [[Deployment]].
+
+1. **Mark** documents past `expiresAt` as expired, so the workspace stops serving them mid-window (`410`).
+2. **Purge** each one through `purgeDocument`: every object under `documents/:id/` (upload, source, normalized model, exports, reports, renders), then the row.
+3. **Prune** empty batches, owner/global rules unused for 30 days, and stale rate-limit buckets. A prune failure is swallowed to `0`, so it cannot abort the load-bearing expiry pass.
+4. **Admit** anything left queued behind a slot nothing freed (`admitStalled`). This step belongs to the HTTP endpoint `/api/cron/cleanup` only. `pnpm cleanup` talks to the database directly and does the first three steps, but not this one.
+
+A run is bounded to **50 documents**, and a backlog is worked down over successive runs. **Order matters:** the row is the only thing that knows where the bytes are, so it is deleted **last, and only if storage cleared**. A blob already gone counts as deleted, and so does a document removed by someone else mid-sweep (fixed in 1.8.0, [#140](https://github.com/Anonify-v2-0/Anonify2.0/issues/140)). One document that cannot be purged is counted, logged and retried next run instead of stopping the rest. A message and its attachments share an expiry, and purging the message cascades to its children.
+
+Retention is **1 h, 6 h, 24 h or 3 days**, chosen at upload. Extending it recomputes from **creation**, capped at **72 hours**, so renewing repeatedly converges on the ceiling instead of walking it forward. Attachments share their parent's clock.
+
+---
+
+## 10. Failure, from the user's side
 
 | Failure | What the user sees | What is true |
 | --- | --- | --- |
-| Model provider down | Suggestions are sparse or absent | Deterministic detection still ran; manual redaction works |
-| Extractor throws | "We couldn't analyze this document" + Retry | Source is untouched |
+| Model provider down or unconfigured | Sparse or absent suggestions, and a degraded notice in the usage panel | Deterministic detection ran; manual redaction, search and rules work |
+| Extractor throws | "We couldn't analyze this document" + Retry (if retryable) | Source untouched |
+| Failed *after* extraction (e.g. `rule-too-broad`) | The editor opens with a failure banner | Manual review is real; an empty list is not "nothing to redact" |
 | Quota exceeded | The limit, and when it resets | Nothing was deleted |
-| Stream drops | Reconnects and resumes | Run continues regardless |
-| Export verification fails | "did not pass verification and was not saved" | No file was written, no link issued |
+| Stream drops | Reconnects and resumes | The run continues regardless |
+| Export verification fails | "did not pass verification and was not saved" | No file written, no link issued |
 
-The recurring sentence in the error copy — *your original file is safe and was not modified* — is not reassurance. It is the architecture: the source is never mutated, so it is simply true.
-
-### The 14 failure codes
-
-Two rules hold in `lib/workflows/failure.ts`:
-
-1. **The message a user sees always comes from the table**, never from the thrown error. The raw text is read only to pick a code and is then discarded — a parser or driver error is not guaranteed to be free of document content.
-2. **`retryable` answers one question**: could running the same pipeline again, right now, produce a different result? An unsupported file type does not become supported on the second attempt, and offering a button that cannot work is worse than offering none.
-
-| Code | Meaning | Retryable |
-| --- | --- | --- |
-| `unsupported-type` | Not a format Anonify can read. The supported set is generated from the format register. | No |
-| `extension-mismatch` | Contents do not match the extension — a `.pdf` that is actually a zip. | No |
-| `empty-file` | Zero bytes. | No |
-| `too-large` | Larger than this instance's `MAX_UPLOAD_BYTES`. | No |
-| `corrupt-source` | The stored copy no longer matches its upload checksum, so it was not read. | No |
-| `missing-upload` | The blob was removed before ingest, or the row is gone. | No |
-| `too-complex` | More than this instance will read or expand: too many messages or parts, too deeply nested, too much content behind them. Refused whole. | No |
-| `empty-container` | A mailbox with no readable messages. Distinct from `empty-file` — telling somebody their 30 MiB archive is empty would send them looking for the wrong problem. | No |
-| `quota` | Needs more of today's allowance than is left; resets at midnight UTC. Not retryable even so — a retry pressed before it resets spends a rate-limit token to fail the same way. | No |
-| `internal-state` | Stopped partway and cannot resume. Also the fallback for an unrecognised `FatalError`. | No |
-| `configuration` | The instance is not fully configured. Needs an administrator, not a retry. | No |
-| `storage` | The file store could not be reached. Usually temporary. | **Yes** |
-| `database` | The database could not be reached. Usually temporary. | **Yes** |
-| `timeout` | Took longer than allowed and was stopped. Usually temporary. | **Yes** |
-| `unknown` | Catch-all. The original file was not modified. | **Yes** |
-
-Classification reads the **message text** against an ordered regex list (first match wins), never the error's class or stack. The module imports nothing, so the client can classify a stored code without pulling the server in behind it.
+The recurring sentence in the error copy, *your original file is safe and was not modified*, is not reassurance. It is the architecture: the source is never mutated, so it is simply true.
 
 ---
 
 ## See also
 
-- [[Architecture]] · [[Redaction Engine]] · [[Troubleshooting]] · [[Data Model]]
+- [[Failure Codes]] · [[Architecture]] · [[Streaming IO]] · [[Batches and Mailboxes]] · [[Troubleshooting]]

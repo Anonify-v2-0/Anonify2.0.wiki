@@ -12,52 +12,45 @@ A tool that draws a black rectangle over live text is not a redaction tool. It i
 
 ### The invariants
 
-Not preferences. A change that breaks one will not be merged, however good the rest of it is.
+A change that breaks one will not be merged, however good the rest of it is.
 
 | # | Invariant |
 | --- | --- |
-| 1 | **The source file is never mutated.** A bad redaction must be a bad *export*, never a lost document. |
-| 2 | **Only `status === "accepted"` reaches the exporter.** There is no code path where a detector's output is applied on its own. |
-| 3 | **Redaction removes; it never covers.** No overlay, no white text, no deletable annotation. |
-| 4 | **Every export is verified before delivery.** Re-open, read adversarially, refuse if an accepted value survived. |
-| 5 | **A model's output is located, never trusted.** Find the text in the source ourselves; discard what cannot be located. |
-| 6 | **Nothing logs document content.** Ids, stages, durations, error categories. |
-| 7 | **SHA-256 is not encryption.** Integrity and HMAC only. |
-| 8 | **Keys are random.** Never derived from anything an attacker controls. |
+| 1 | **The source file is never mutated.** |
+| 2 | **Only `status === "accepted"` reaches the exporter.** |
+| 3 | **Redaction removes; it never covers.** |
+| 4 | **Every export is verified before delivery.** |
+| 5 | **A model's output is located, never trusted.** |
+| 6 | **Nothing logs document content.** |
+| 7 | **SHA-256 is not encryption.** |
+| 8 | **Keys are random.** |
 
-Found a way to violate one that the tests do not catch? That is a **security issue and a welcome contribution** — report it privately first ([[Security Model]]), ideally with a failing test.
+Found a way to violate one that the tests do not catch? That is a **security issue and a welcome contribution**. Report it privately first ([[Security Model]] §13), ideally with a failing test.
 
 ---
 
 ## 2. Design positions
 
-Things people reasonably ask for that we are deliberately not doing.
+**No accounts, no auth.** The repo is meant to run on your own machine against your own database and storage. The hosted demo is anonymous by design. For multi-user with real identities, **fork it**: ownership flows through one function (`requireDocument`), so swapping the identity source is a small change.
 
-**No accounts, no auth.** This repo is meant to be cloned and run on your own machine, against your own database and storage. There is no login because there is nobody else on your instance. The hosted demo is anonymous by design: a session cookie is the identity, appropriate for a temporary demo and inappropriate for a multi-tenant product — which is fine, because it is not one. If you need multi-user with real identities, **fork it**: ownership already flows through one function (`requireDocument`), so swapping the identity source is a small change. We are not carrying that complexity in the main line.
+**No telemetry that leaves the machine.** Usage counters are rows in your own database.
 
-**No telemetry that leaves the machine.** Usage counters are local rows in your own database. Nothing phones home.
-
-**No vendor lock-in that breaks local dev.** Vercel Blob, Neon and the AI Gateway are the *deployed* defaults, not requirements. A clone runs against local Postgres, local MinIO and local Tesseract with no account anywhere, and CI proves it on every pull request by booting that stack and redacting a document through it. **If you find a code path that only works on Vercel, that is a bug — report it as one.**
+**No vendor lock-in that breaks local dev.** Vercel Blob, Neon and the AI Gateway are the *deployed* defaults, not requirements. A clone runs against local Postgres, local RustFS, local Tesseract and **a local model** with no account anywhere. CI proves the first three on every pull request, and the model weekly. **A code path that only works on Vercel is a bug.** An OpenAI-compatible vendor is a row in `lib/ai/providers/compatible.ts`, not code.
 
 ---
 
 ## 3. Setup
 
 ```bash
-pnpm setup                                  # writes .env, generates the two required secrets
-docker compose up -d postgres minio minio-init
+pnpm setup                                          # writes .env, generates secrets, can start things for you
+docker compose up -d postgres rustfs rustfs-init
 pnpm db:migrate
 pnpm dev
 ```
 
-To run the whole thing in containers instead, `docker compose up -d` and skip the rest. `pnpm setup --local --defaults --yes` answers everything with defaults, which is what a scripted install or a Dockerfile wants.
+Or `docker compose up -d` for everything in containers. `pnpm setup --local --defaults --yes` answers everything with defaults. A model is optional, which is a reasonable way to develop the UI and the way CI runs.
 
-Two things about `pnpm setup` worth knowing if you touch it:
-
-- Every default it prints comes from the code that enforces it — `defaultsFor`, `DEFAULT_EML_LIMITS`, `DEFAULT_EXPANSION_LIMITS` — rather than being copied into the script, so a number shown during setup and a number in force cannot disagree. **If you add a limit, export its defaults and its `envName` and the script picks it up.** A setup script that lies about the defaults is worse than none.
-- Re-running it offers to reuse the existing secrets, because `ENCRYPTION_KEY` is not a password to be rotated casually.
-
-`AI_GATEWAY_API_KEY` is genuinely optional — without it the contextual pass is skipped and deterministic detectors, manual redaction and export all still work. That is a reasonable way to develop the UI, and the only way CI runs.
+**If you touch `pnpm setup`:** every default it prints comes from the code that enforces it (`defaultsFor`, `DEFAULT_EML_LIMITS`, `DEFAULT_EXPANSION_LIMITS`, …), never copied into the script. **If you add a limit, export its defaults and its `envName` and the script picks it up.** A setup script that lies about the defaults is worse than none.
 
 ---
 
@@ -67,80 +60,110 @@ Two things about `pnpm setup` worth knowing if you touch it:
 pnpm lint && pnpm typecheck && pnpm test && pnpm build
 ```
 
-CI runs these four in parallel, plus a migration check, a **Database tests** job with a real Postgres, and a **Compose stack** job that builds the images and runs `pnpm smoke` against them. They must pass.
+CI also runs **Migrations**, **Database tests**, **OCR**, the **Compose stack** (`pnpm smoke` for every format), and **Changelog**. See [[Testing and Benchmarks]] §5.
 
-If you touched cleanup, quotas or anything that writes to the database, run the database suites too. They need a **throwaway** Postgres — never your working one, because they create and delete rows:
+| If you touched… | Also run |
+| --- | --- |
+| OCR, image extraction, where image redactions land | `pnpm ocr:warm` once, then `pnpm test` (runs the real-engine suites) |
+| cleanup, quotas, rules, Hush tools, anything writing to the DB | `pnpm test:db` against a **throwaway** `TEST_DATABASE_URL` |
+| anything the container assembles (native deps, workflow runtime, storage, Dockerfile) | `docker compose up -d --build --wait && pnpm smoke && docker compose down -v` |
+| a parser or an exporter | `pnpm bench`: a row suddenly ten times slower is the signal (quadratic range mapping and string edits do not show up in small unit fixtures) |
+| the provider layer | `ANONIFY_OLLAMA_TESTS=1` with a pulled Qwen3-VL, or `pnpm smoke --ai` against a verified model |
 
-```bash
-export TEST_DATABASE_URL=postgresql://anonify:anonify@localhost:5432/anonify_test
-
-# The migration CLI reads DATABASE_URL, so point it at the same database once.
-DATABASE_URL="$TEST_DATABASE_URL" pnpm db:migrate:deploy
-pnpm test:db
-```
+**Adding a format** means an entry in `lib/documents/formats.ts` (typed against `DocumentKind`, so a half-added kind does not compile), a case in `scripts/smoke.ts` `CASES`, and an adversarial case (a guard test requires one).
 
 ---
 
 ## 5. Where things live
 
-Read the doc that covers your area first — most of these decisions have a reason, and the reason is usually written down.
+Read the doc that covers your area first. Most decisions have a reason, and the reason is usually written down.
 
 | Area | Doc | Wiki |
 | --- | --- | --- |
-| The four-layer separation | `docs/architecture.md` | [[Architecture]] |
-| The durable pipeline | `docs/workflow.md` | [[Processing Workflow]] |
+| The four layers, identity, concurrency | `docs/architecture.md` | [[Architecture]] |
+| The durable pipeline, batch export, expiry | `docs/workflow.md` | [[Processing Workflow]] |
+| Failure classification | `docs/failure-codes.md` | [[Failure Codes]] |
 | Detection order and cost | `docs/ai-engine.md` | [[Redaction Engine]] |
-| Why each format is shaped the way it is | `docs/pipelines.md` | [[Supported Formats]] |
+| Providers, verification, prices | `docs/ai-providers.md`, `docs/connect-openai.md` | [[AI Providers]] |
+| Each format's pipeline, methods, vaults, mailbox rebuild | `docs/pipelines.md` | [[Supported Formats]] · [[Export and Anonymisation]] · [[Batches and Mailboxes]] |
+| Drivers, keys, encryption | `docs/storage.md` | [[Storage and Encryption]] |
+| Streaming readers | `docs/streaming.md` | [[Streaming IO]] |
 | The HTTP surface | `docs/api.md` | [[API Reference]] |
 | The schema | `docs/data-model.md` | [[Data Model]] |
-| Redux store, undo, selectors, hooks | `docs/client-state.md` | — |
-| The component tree | `docs/editor.md` | — |
-| Signed tokens, report verification, preset enforcement | `docs/security-internals.md` | [[Security Model]] |
-| Storage drivers and the blob key layout | `docs/storage.md` | — |
-| Failure classification | `docs/failure-codes.md` | [[Processing Workflow]] |
-| The visual language | `DESIGN.md` | — |
+| Components, search, rules, Hush | `docs/editor.md` | [[Review Workspace]] · [[Search and Rules]] · [[Hush Assistant]] |
+| Store, undo, hooks | `docs/client-state.md` | [[Review Workspace]] §7 |
+| Tokens, report checks, presets, patterns, Hush | `docs/security-internals.md` | [[Security Model]] |
+| Presets | `docs/presets.md` | [[Redaction Presets]] |
+| Vercel | `docs/deploy-vercel.md` | [[Deployment]] |
+| MinIO → RustFS | `docs/migrate-object-storage-to-rustfs.md` | [[Upgrading]] |
+| Corpus and model benchmarks | `benchmarks/README.md` | [[Testing and Benchmarks]] |
+| The visual language | `DESIGN.md` | |
 
 ---
 
 ## 6. Style
 
-- **Comments explain why, not what.** The code says what it does. A comment earns its place by recording a decision, a constraint, or a trap — several comments in this codebase exist because a test caught a real bug and the next person deserves to know.
-- **Match the surrounding code.** It is consistent; keep it that way.
-- **Keep processing logic out of React.** Nothing in `lib/` imports a component, which is why the same code runs in a workflow step, a route handler, and a test against a real file.
+- **Comments explain why, not what.** Several comments in this codebase exist because a test caught a real bug and the next person deserves to know.
+- **Match the surrounding code.**
+- **Keep processing logic out of React.** Nothing in `lib/` imports a component.
 - **Prefer a simple implementation** until a measurement says otherwise.
 
----
+### Tests
 
-## 7. Tests
-
-A change to redaction behaviour needs a test that **reads the produced artifact**, not one that asserts a function was called. The pattern is in `tests/security.test.ts`: build a real file, redact it, then try to get the value back out.
-
-Three bugs in this codebase were found by tests written that way, and none would have been caught by mocking:
-
-- sharp silently ignoring a second `resize`, so pixelation kept full detail;
-- undo snapshots aliasing an Immer draft, so undo restored what it was meant to replace;
-- pdf.js detaching a buffer, so the next reader got nothing.
-
-More: [[Testing and Benchmarks]].
+A change to redaction behaviour needs a test that **reads the produced artifact**, not one that asserts a function was called. Build a real file, redact it, then try to get the value back out (`tests/security.test.ts` is the pattern). **Never commit real personal data.**
 
 ---
 
-## 8. Commits and PRs
+## 7. Commits and pull requests
 
-- **Explain *why* in the commit body.** What changed is in the diff.
-- **One concern per PR.**
-- If you found a bug while doing something else, **say so in the PR** — that is the most valuable sentence in most changelogs.
+- Explain **why** in the commit body. What changed is in the diff.
+- One concern per PR.
+- If you found a bug while doing something else, **say so in the PR**. That is the most valuable sentence in most changelogs.
+- Issue templates: [bug report](https://github.com/Anonify-v2-0/Anonify2.0/issues/new?template=bug_report.yml) · [feature request](https://github.com/Anonify-v2-0/Anonify2.0/issues/new?template=feature_request.yml). Community: [`CODE_OF_CONDUCT.md`](https://github.com/Anonify-v2-0/Anonify2.0/blob/main/CODE_OF_CONDUCT.md).
 
-Issue templates: [bug report](https://github.com/Anonify-v2-0/Anonify2.0/issues/new?template=bug_report.yml) · [feature request](https://github.com/Anonify-v2-0/Anonify2.0/issues/new?template=feature_request.yml). Community expectations: [`CODE_OF_CONDUCT.md`](https://github.com/Anonify-v2-0/Anonify2.0/blob/main/CODE_OF_CONDUCT.md).
+---
+
+## 8. Releases: labels move the version
+
+`.github/workflows/release.yml` reads a merged PR's labels, moves the version in `package.json`, tags it and publishes a release. **Nobody edits the version by hand.**
+
+| Bump | Labels |
+| --- | --- |
+| **minor** (`1.9.0` → `1.10.0`) | `enhancement`, `formats` |
+| **patch** (`1.9.2` → `1.9.3`) | `bug`, `performance`, `testing`, `ci`, `infrastructure`, `ux`, `accessibility`, `security`, `benchmark` |
+| **nothing** | `docs`, `documentation`, and anything not listed |
+
+- The highest bump wins. `docs` never vetoes, it only fails to raise.
+- `security` is a **patch** on purpose: a bypass fix is urgent, not incompatible.
+- **No label produces a major.** `2.0.0` is dispatched by hand by an admin.
+- `main` is protected, so the bump arrives as a `release/vX.Y.Z` PR that the job opens, merges and tags. If that merge is refused, the PR is left open, and the version is delayed rather than lost. Requirements: *Actions may open pull requests* must be allowed (org and repo), and the bump PR is opened by `GITHUB_TOKEN`, so it starts no workflows.
+- The table lives in `scripts/release-labels.mjs`, shared by `release.yml` and `ci.yml`.
+
+### The changelog: a fragment per pull request
+
+**A PR that moves the version must add a changelog fragment in the same PR.** CI fails without one.
+
+```
+changelog.d/<issue-or-pull-request-number>.<section>.md
+```
+
+Sections: `added`, `changed`, `deprecated`, `removed`, `fixed`, `security`. One entry per file, no leading `-`, written **for someone self-hosting Anonify who is deciding whether to pull**: what changed in the output, what changed in configuration, what needs a migration. Not the refactors.
+
+```markdown
+MBOX mailboxes are accepted as an upload, and open as a batch with one
+document per message
+```
+
+Fragments are separate files so that concurrent PRs never conflict. The release workflow assembles them into `CHANGELOG.md`, publishes that section as the GitHub release body, and deletes them in the same commit. **Never edit `CHANGELOG.md` or the `package.json` version by hand.** A PR that needs no entry (docs, a pure refactor) should carry no version-moving label. More: [`changelog.d/README.md`](https://github.com/Anonify-v2-0/Anonify2.0/blob/main/changelog.d/README.md).
 
 ---
 
 ## 9. The standing ask
 
-**Benchmark it.** The architecture claims that deterministic detection plus a narrow model pass costs far fewer tokens than sending documents to a model, at comparable quality. **Nobody has measured that, and it could be wrong.** See [[Testing and Benchmarks]] and [#55](https://github.com/Anonify-v2-0/Anonify2.0/issues/55).
+**Run the benchmark.** The harness, the corpus and the scoring exist, and the pattern baseline is measured. What is missing is a published model run: [#153](https://github.com/Anonify-v2-0/Anonify2.0/issues/153). See [[Testing and Benchmarks]] §6.
 
 ---
 
 ## See also
 
-- [[Good First Issues]] · [[Roadmap]] · [[Security Model]] · [[Glossary]]
+- [[Good First Issues]] · [[Roadmap]] · [[Security Model]] · [[CLI Reference]] · [[Glossary]]

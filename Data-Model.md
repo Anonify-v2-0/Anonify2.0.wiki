@@ -1,6 +1,6 @@
 # Data Model
 
-`prisma/schema.prisma` — Postgres via Prisma, twelve models.
+`prisma/schema.prisma`: Postgres via Prisma 7 (`@prisma/adapter-pg` or `@prisma/adapter-neon`), **thirteen models**, plus the workflow world's own tables when self-hosted.
 
 Full reference with every column: [`docs/data-model.md`](https://github.com/Anonify-v2-0/Anonify2.0/blob/main/docs/data-model.md).
 
@@ -8,12 +8,12 @@ Full reference with every column: [`docs/data-model.md`](https://github.com/Anon
 
 ## Four properties to hold in mind
 
-Almost everything in the database is **metadata about bytes that live elsewhere**. The source file, the normalized model, every export and every report are sealed in blob storage and addressed by key. The columns point at them, checksum them, and record what was decided.
+Almost everything in the database is **metadata about bytes that live elsewhere**. The source, the normalized model, every export, report and batch vault are sealed in object storage and addressed by key. The columns point at them, checksum them, and record what was decided.
 
-1. **Extraction text never sits in the database in the clear.** The normalized model is encrypted and stored outside the row (`normalizedBlobKey`). `Redaction.text` is the one exception, and only because a suggestion the reviewer has not accepted yet still needs to be shown.
-2. **The row is the record.** A durable run's progress lives on its row, not in the response that started it, so a window that closes and reopens reads the same truth as the one that began the work.
-3. **Charges are idempotent** by writing the fact of having charged back onto the row that produced them. A retried step reads its own row before deciding whether to charge again.
-4. **A batch owns decisions, not processing.** Each document keeps its own run, its own quota and its own failure; the batch is only what makes a decision taken in one of them apply to the others.
+1. **Extraction text never sits in the database in the clear.** The normalized model is sealed outside the row. `Redaction.text` is the one exception, because a suggestion not yet decided still has to be shown, and it dies with its document. A pattern that outlives documents (`OwnerRule`) is **sealed with the master key**.
+2. **The row is the record.** A durable run's progress lives on its row, not in the response that started it, so a window that closes and reopens reads the same truth.
+3. **Charges are idempotent**, because the fact of having charged is written onto the row that produced the charge.
+4. **A batch owns decisions, not processing.** Each document keeps its own run, quota and failure; the batch only makes a decision in one apply to the others.
 
 ---
 
@@ -24,116 +24,147 @@ erDiagram
     Batch ||--o{ Document : groups
     Batch ||--o{ BatchRule : "carries decisions across files"
     Batch ||--o{ BatchExport : "one archive run"
-    Document ||--o{ Document : "Attachments — parentDocumentId"
+    Document ||--o{ Document : "Attachments: parentDocumentId"
     Document ||--o{ Redaction : "suggested / accepted / rejected"
-    Document ||--o{ GlobalRule : "applied everywhere"
+    Document ||--o{ GlobalRule : "rules applied here"
+    BatchRule ||--o{ GlobalRule : "copies (batchRuleId)"
+    OwnerRule ||--o{ GlobalRule : "copies (ownerRuleId, unenforced)"
     Document ||--o{ ProcessingEvent : "run history"
     Document ||--o{ ExportArtifact : "generated outputs"
-    Document ||--o{ AiUsage : "tokens — unenforced documentId"
+    Document ||--o{ AiUsage : "tokens (unenforced documentId)"
 
     Document {
         string id PK
-        string status "queued to ready, or failed"
+        string status "queued … ready | expanded | failed | expired"
+        string encryptionFormat "v0 | v1"
+        json normalizedIndex "page byte offsets"
         string batchId FK
         string parentDocumentId FK
-        json metadata
     }
     Redaction {
         string id PK
-        string documentId FK
         string status "the exporter reads accepted only"
+        string method "mask | pseudonymize | tokenize | encrypt"
+        string ruleId "set when a rule made it"
+    }
+    OwnerRule {
+        string id PK
+        string sealedPattern "master-key sealed"
+        datetime expiresAt "30 days after last use"
     }
     Setting {
         string key PK
-        json value "written by the rate-limit CLI"
+        json value "rate-limit CLI; sealed ChatGPT sign-in"
     }
     RateLimit {
         string key PK
-        int tokens "token bucket"
+        float tokens "token bucket"
     }
     UsageRecord {
-        string fingerprint PK
-        string date PK
-        int used "daily quota"
+        string fingerprint
+        date date "one row per identity per UTC day"
     }
 ```
 
-A `Document` is the hub. Most other tables hang off `documentId` and **cascade on delete**, so a purged document takes its redactions, rules, events, exports and AI usage with it.
-
-`Batch` sits to the side: it groups documents for review decisions without coupling their processing.
-
-`Setting`, `RateLimit` and `UsageRecord` are operational tables with no foreign key to a document. `AiUsage` carries a `documentId` for telemetry that the schema does not enforce.
+`Document` is the hub. Most tables hang off `documentId` and **cascade on delete**, so a purged document takes its redactions, rules, events and exports with it. `Batch` sits to the side. `OwnerRule`, `Setting`, `RateLimit`, `UsageRecord` and `AiUsage` do not cascade from a document.
 
 ---
 
 ## The models
 
-| Model | What it holds |
+| Model | What it holds | Notable since v1.1 |
+| --- | --- | --- |
+| **`Document`** | The hub: status, kind, MIME, size, page count, preset, `error` / `errorCode`, the blob keys (`uploadBlobKey`, `sourceBlobKey`, `normalizedBlobKey`, `processedBlobKey`), checksums, the wrapped data key, `workflowRunId`, owner and quota keys, batch and parent links, `metadata` | **`encryptionFormat`** (1.6.0), **`normalizedIndex`** (1.7.0), status **`expanded`** |
+| **`Batch`** | a group of documents sharing a review pass and a download | |
+| **`BatchRule`** | a decision carried across a batch, including documents still processing | **`kind`, `matchCase`, `wholeWord`, `enabled`** (1.9.0) |
+| **`GlobalRule`** | a rule applied to one document, created directly or copied from a `BatchRule` / `OwnerRule`. Every redaction it makes carries its id. | `kind`, `matchCase`, `wholeWord`, **`ownerRuleId`** (1.9.0) |
+| **`OwnerRule`** | a **global rule**: "redact this in everything I upload". Pattern **sealed**, expires **30 days after last use**, at most **200 per owner** | **new in 1.9.0** |
+| **`BatchExport`** | one durable batch-export run: status, totals, per-document `documents` JSON, options (incl. `output`), `cancelRequested` | |
+| **`Redaction`** | one suggestion or decision: source (`ai` / `user` / `rule`), type, category, confidence, **status**, **method**, page / offsets / box / cell, text, reason, `ruleId` | |
+| **`ProcessingEvent`** | append-only run history: ids, stages, counts, durations, **never content** | |
+| **`ExportArtifact`** | a generated output: blob key, checksum, MIME, size, applied/verified counts, metadata-sanitised and label flags, **variant**, `reportBlobKey` / `reportChecksum`, **`vaultBlobKey` / `vaultChecksum`** (batch exports only) | |
+| **`UsageRecord`** | daily quota per identity per UTC day: `pdfPages`, `docxPages`, `xlsxCells`, `textPages`, `pptxSlides`, `emailKilobytes`, `images`, `uploads` | **`assistantTokens`** (1.9.0) |
+| **`AiUsage`** | per model call: task, model, input/output tokens, duration, chunks. What the spend cap and the usage panel are computed from. `task: "assistant"` for Hush. | |
+| **`Setting`** | runtime key/value: rate-limit overrides written by the CLI (effective without restart); the sealed ChatGPT sign-in (`ai.login.openai`) | sign-in row (1.8.0) |
+| **`RateLimit`** | token buckets (`tokens` is a float because refill is continuous), pruned by the sweep | |
+
+### `Document.status`
+
+`queued → extracting → normalizing → analyzing → ready`, or `failed` from any stage. **`expanded`** is the terminal status of a container (a mailbox that became a batch: neither ready nor failed). **`expired`** is set by the sweep before purging. A document `queued` with no `workflowRunId` is waiting for admission.
+
+### `Document.metadata` (known keys)
+
+| Key | Meaning |
 | --- | --- |
-| **`Document`** | The hub. Status, format, blob keys, checksum, wrapped data key, expiry, the run id, the charge record, and a `metadata` JSON. |
-| **`Batch`** | A group of documents sharing one review pass and one archive. |
-| **`BatchRule`** | A decision carried across every document in a batch — including ones still being analyzed when it was made. |
-| **`GlobalRule`** | The same idea within one document: search server-side, write one accepted redaction per hit. Deleting the rule removes exactly what it created. |
-| **`BatchExport`** | One archive run. Its `documents` JSON is the progress UI's source of truth. |
-| **`Redaction`** | `suggested` → `accepted` / `rejected`. **The exporter reads `accepted` only.** |
-| **`ProcessingEvent`** | Run history. Ids, stages, counts, durations — never content. |
-| **`ExportArtifact`** | A generated output and its checksum. |
-| **`UsageRecord`** | Daily quota consumption, keyed by fingerprint + UTC date. |
-| **`AiUsage`** | Token counts per call — what the spend cap is estimated from. |
-| **`Setting`** | Runtime settings, written by `pnpm rate-limit set`, read without a restart. |
-| **`RateLimit`** | The token buckets. Pruned by the expiry sweep. |
+| `quotaCharged` | **the idempotent charge mark**, set in the same transaction as the `UsageRecord` increment |
+| `ocrPages` | PDF pages read by OCR |
+| `imageClass` | `document` / `photograph` / `mixed` |
+| `preset` | mirrored from the column |
+| `width`, `height`, `format` | image dimensions and format |
 
 ---
 
-## The `Batch` → `Document` → `Attachment` self-relation
+## The `Document` → `Document` self-relation ("Attachments")
 
-The one that deserves a second look. `Document.parentDocumentId` is a self-relation named `"Attachments"`.
+An attachment is **a document in its own right** (its own run, extraction, review and export) while still being *part of* its message. So it is a child `Document`:
 
-An email's attachment is **a document in its own right** — its own run, its own extraction, its own review, its own export — while still being *part of* the message it came from. So it is a child `Document`, and the message that carried it is its parent. A message with attachments becomes a **batch** whose members are the message and its children.
+- `parentDocumentId`: the message, `onDelete: Cascade` (purging the message takes its attachments);
+- `sourcePartPath`: the MIME part path (`0.3`), **not the filename**. Filenames collide and get redacted; only the path is unique and stable.
+- `@@unique([parentDocumentId, sourcePartPath])`: **one child per part**, enforced by the database. Expansion is retried like any step and re-parses from scratch, and this constraint is what makes a second pass converge instead of duplicating.
 
-Consequences worth knowing:
-
-- A child's rows cascade from its parent's, so purging the message takes its attachments with it.
-- Parent and children share an expiry, so a single sweep page routinely holds both.
-- A redacted attachment is substituted back into the message on the message's own export.
-
-The mailbox case is the same shape one level up: an `.mbox` expands into one document per message and then reaches the terminal `expanded` status — it is never extracted and never exported as a file. See [[Processing Workflow]].
+A mailbox is the same shape one level up: its messages are children keyed by message index, and the mailbox ends `expanded`. The batch download's folder tree is a pure function of these two columns. See [[Batches and Mailboxes]].
 
 ---
 
-## `Document.metadata`
+## How rules are stored
 
-A JSON column, because the shape genuinely differs per format: page counts for a PDF, sheet names for a workbook, slide counts for a deck, MIME structure for a message. Nothing in it is the document's text.
+| Scope | Decision row | Per-document copy | Redactions |
+| --- | --- | --- | --- |
+| Document | none | `GlobalRule` | `Redaction.ruleId` → the `GlobalRule` |
+| Batch | `BatchRule` | `GlobalRule` with `batchRuleId` | same |
+| Global | `OwnerRule` (sealed) | `GlobalRule` with `ownerRuleId` (plaintext, dies with the document) | same |
+
+`normalizedPattern` folds a literal to lower case and single spaces, while a RegEx is kept exactly (folding `\D` to `\d` would change it). A carry skips a decision whose copy already exists, so a retried processing step cannot apply it twice. Every write that materialises a decision is planned first and then written in **one transaction**.
 
 ---
 
 ## Migrations
 
-Migrations are the canonical workflow, and CI applies them to an empty database on every push.
+| Migration | Adds |
+| --- | --- |
+| `20260904081104_db_init` | the base schema |
+| `20260904084611_add_settings` | `Setting` |
+| `20260905000000_add_document_error_code` | `Document.errorCode` |
+| `20260905090000_add_export_report` | export reports |
+| `20260905100000_add_batches` | `Batch`, `BatchRule` |
+| `20260905110000_add_document_preset` | `Document.preset` |
+| `20260905120000_add_format_quotas` | per-format `UsageRecord` columns |
+| `20260905130000_add_batch_exports` | `BatchExport` |
+| `20260905140000_add_attachment_provenance` | `parentDocumentId`, `sourcePartPath` |
+| `20260906100000_add_redaction_method` | `Redaction.method` |
+| `20260906110000_add_export_variant` | `ExportArtifact.variant` |
+| `20260906120000_add_export_vault` | batch vault keys and checksums |
+| `20260923120000_add_encryption_format` | `Document.encryptionFormat` (**1.6.0**) |
+| `20260927120000_add_normalized_index` | `Document.normalizedIndex` (**1.7.0**) |
+| `20260927140000_add_pattern_rules` | rule kinds/options, `enabled`, `ownerRuleId`, **`OwnerRule`** (**1.9.0**) |
+| `20260927160000_add_assistant_quota` | `UsageRecord.assistantTokens` (**1.9.0**) |
 
 ```bash
-pnpm db:migrate         # create and apply a migration in development
-pnpm db:migrate:deploy  # apply existing migrations (CI, production)
-pnpm db:push            # schema straight to the database, for scratch work only
+pnpm db:migrate         # create and apply (development)
+pnpm db:migrate:deploy  # apply existing (CI, production, upgrades)
+pnpm db:push            # scratch work only
 ```
 
-The migration CLI reads `DATABASE_URL`, so point it at the same database once when you run it against a container.
+CI applies every migration to an empty database and **fails if the schema and the migrations disagree**.
 
 ---
 
 ## Testing against a real database
 
-`TEST_DATABASE_URL` points `pnpm test:db` at a **throwaway** database. These suites create and delete rows, so it must never be `DATABASE_URL`. Unset means they skip and `pnpm test` still passes.
-
-Two things are tested there rather than in unit tests, deliberately — they are properties of the **row**, and a fake would agree with whatever the code did:
-
-- **Expiry ordering** — storage first, the row second, and only if the storage actually went.
-- **Quota accounting** — atomicity, and charge-once behaviour across a retried step.
+`TEST_DATABASE_URL` points `pnpm test:db` at a **throwaway** database (never `DATABASE_URL`: the suites create and delete rows). Properties of the **row** are tested there rather than with fakes, which would agree with whatever the code did: expiry ordering (storage first, row last, only if storage went), quota atomicity and charge-once under retries, attachment and mailbox expansion idempotence, and the batch download end to end.
 
 ---
 
 ## See also
 
-- [[API Reference]] — the routes over these rows
-- [[Processing Workflow]] — what writes them
-- [[Architecture]] — why the text lives outside the database
+- [[API Reference]] · [[Processing Workflow]] · [[Storage and Encryption]] · [[Search and Rules]]

@@ -18,7 +18,22 @@ A narrowed search is carried forward everywhere it matters, because a short list
 - the editor says which preset the document was analyzed with,
 - the export report records it.
 
-`categoryAllowed` applies to **model proposals too**, not just to the deterministic detectors — a narrowed preset that the contextual pass ignored would be a preset in name only. See [[Security Model]].
+`categoryAllowed` applies to **model proposals too**, not just to the deterministic detectors: the model's per-chunk text detections and its spreadsheet column judgements are both filtered by it, and so are detections written by the workflow's expansion path. Asking a model to stay inside the preset is not the same as it having done so, and a narrowed preset that the contextual pass ignored would be a preset in name only. See [[Security Model]] §8.
+
+### The disclaimer, verbatim
+
+`PRESET_DISCLAIMER` is a constant, so it cannot drift between the places it appears:
+
+> A preset changes what we look for, not what you are responsible for. It is a starting point for your review — nothing here certifies a document, and anything a preset does not look for stays in the file.
+
+| Where | What is shown |
+| --- | --- |
+| **Upload panel** | the full disclaimer under the chooser, with the preset's "looks for" list |
+| **Workspace header** | "looked for *<preset>*", so an empty inspector is not read as a clean document |
+| **Export report** | `lookedFor { presetId, presetLabel, categories, narrowed }`, plus a note when narrowed: *anything outside them was never proposed, so its absence from these counts is not evidence it is absent from the file* |
+| **Export dialog** | the same idea, before you download |
+
+`presetNarrows` keeps the warning honest: the default preset is still a choice you made, but it narrows nothing, so it shows no narrowing note. A warning that does not apply is how real warnings stop being read.
 
 ---
 
@@ -96,7 +111,15 @@ Presets are **data**, so changing what one covers is a reviewable diff rather th
 
 ---
 
+## Presets and the rest of the review
+
+- A preset narrows **detection** only. **Search and rules are not limited by it**: they match the pattern you type, so you can always find and redact something the preset did not look for.
+- The benchmark harness uses an internal preset with an **empty detector list** to measure "model-only" analysis. It is not a preset anyone can pick. See [[Testing and Benchmarks]].
+
+---
+
 ## See also
 
-- [[Redaction Engine]] — what the detectors and the contextual pass actually do
-- [[Security Model]] — how preset enforcement is verified
+- [[Redaction Engine]]: what the detectors and the contextual pass actually do
+- [[Security Model]]: how preset enforcement is verified
+- [[Search and Rules]]: finding what a preset did not look for
